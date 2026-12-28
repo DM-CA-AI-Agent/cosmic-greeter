@@ -1,9 +1,6 @@
-use cosmic::iced::Subscription;
-use cosmic::iced::futures::channel::mpsc;
-use cosmic::iced::futures::{SinkExt, StreamExt};
 use cosmic_login1_zbus::manager::{InhibitType, ManagerProxy};
 use cosmic_login1_zbus::session::SessionProxy;
-use std::any::TypeId;
+use futures::{StreamExt, channel::mpsc::UnboundedSender};
 use std::error::Error;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -68,26 +65,16 @@ async fn inhibit(manager: &ManagerProxy<'_>) -> zbus::Result<OwnedFd> {
     Ok(fd.into())
 }
 
-pub fn subscription() -> Subscription<Message> {
-    struct LogindSubscription;
-
-    Subscription::run_with(TypeId::of::<LogindSubscription>(), |_| {
-        cosmic::iced::stream::channel(16, |mut msg_tx| async move {
-            match handler(&mut msg_tx).await {
-                Ok(()) => {}
-                Err(err) => {
-                    tracing::warn!("logind error: {}", err);
-                    //TODO: send error
-                }
-            }
-
-            std::process::exit(1);
-        })
-    })
+pub async fn watch(msg_tx: UnboundedSender<Message>) {
+    if let Err(err) = handler(&msg_tx).await {
+        tracing::warn!("logind error: {}", err);
+    }
+    // Without logind's signals the session could never be locked: start over.
+    std::process::exit(1);
 }
 
 //TODO: use never type?
-pub async fn handler(msg_tx: &mut mpsc::Sender<Message>) -> Result<(), Box<dyn Error>> {
+pub async fn handler(msg_tx: &UnboundedSender<Message>) -> Result<(), Box<dyn Error>> {
     let connection = Connection::system().await?;
     let manager = ManagerProxy::new(&connection).await?;
     let session_path = manager
@@ -115,34 +102,40 @@ pub async fn handler(msg_tx: &mut mpsc::Sender<Message>) -> Result<(), Box<dyn E
                             if args.start {
                                 tracing::info!("logind prepare for sleep");
                                 if let Some(inhibit) = inhibit_opt.take() {
-                                    msg_tx.send(Message::Inhibit(Arc::new(inhibit))).await?;
+                                    msg_tx.unbounded_send(Message::Inhibit(Arc::new(inhibit)))?;
                                 }
-                                msg_tx.send(Message::Lock).await?;
+                                msg_tx.unbounded_send(Message::Lock)?;
                             } else {
                                 tracing::info!("logind resume");
                                 if inhibit_opt.is_none() {
                                     inhibit_opt = Some(inhibit(&manager).await?);
                                 }
                                 // Immediately update time when resuming from sleep.
-                                msg_tx.send(Message::Common(common::Message::Tick)).await?;
+                                msg_tx.unbounded_send(Message::Status(common::Event::Tick))?;
                             }
                         },
                         Err(err) => {
                             tracing::warn!("logind prepare to sleep invalid data: {}", err);
                         }
                     },
-                    None => {
-                        tracing::warn!("logind prepare to sleep missing data");
-                    }
+                    None => return Err("logind sleep signals ended".into()),
                 }
             },
-            _ = lock.next() =>  {
-            tracing::info!("logind lock");
-            msg_tx.send(Message::Lock).await?;
-        }, _ = unlock.next() => {
-            tracing::info!("logind unlock");
-            msg_tx.send(Message::Unlock).await?;
-        });
+            signal = lock.next() => {
+                if signal.is_none() {
+                    return Err("logind lock signals ended".into());
+                }
+                tracing::info!("logind lock");
+                msg_tx.unbounded_send(Message::Lock)?;
+            },
+            signal = unlock.next() => {
+                if signal.is_none() {
+                    return Err("logind unlock signals ended".into());
+                }
+                tracing::info!("logind unlock");
+                msg_tx.unbounded_send(Message::Unlock)?;
+            },
+        );
 
         interval.tick().await;
     }

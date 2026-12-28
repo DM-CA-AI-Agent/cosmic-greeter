@@ -1,5 +1,4 @@
-use cosmic::widget::{column, text};
-use cosmic::{Element, Task, style};
+use futures::{StreamExt, channel::mpsc::UnboundedSender};
 use icu::datetime::input::DateTime;
 use icu::datetime::options::TimePrecision;
 use icu::datetime::{DateTimeFormatter, DateTimeFormatterPreferences, fieldsets};
@@ -91,49 +90,42 @@ impl Time {
         dtf.format(&DateTime::convert_from(self.now.datetime()))
             .to_string()
     }
-
-    pub fn date_time_widget<'a, M: 'a>(&self, military_time: bool) -> Element<'a, M> {
-        Element::from(
-            column::with_capacity(2)
-                .padding(16.)
-                .spacing(12.0)
-                .push(text::title2(self.format_date()).class(style::Text::Accent))
-                .push(
-                    text(self.format_time(military_time))
-                        .size(if military_time { 112. } else { 75. })
-                        .class(style::Text::Accent),
-                ),
-        )
-    }
 }
 
-pub fn tz_updates() -> Task<TimeZone> {
-    Task::stream(async_fn_stream::fn_stream(|emitter| async move {
+/// Sends the system's time zone, and again whenever it changes.
+pub async fn tz_updates(sender: UnboundedSender<TimeZone>) {
+    let zones = async_fn_stream::fn_stream(|emitter| async move {
         loop {
             if let Err(err) = tz_stream(&emitter).await {
                 tracing::error!("{err:?}");
             }
             _ = time::sleep(Duration::from_secs(60)).await;
         }
-    }))
+    });
+    let mut zones = std::pin::pin!(zones);
+    while let Some(zone) = zones.next().await {
+        if sender.unbounded_send(zone).is_err() {
+            break;
+        }
+    }
 }
 
-pub fn tick() -> Task<()> {
-    Task::stream(async_fn_stream::fn_stream(|emitter| async move {
-        let mut timer = time::interval(time::Duration::from_secs(60));
-        timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+/// Sends at the start of every minute.
+pub async fn tick(sender: UnboundedSender<()>) {
+    let mut timer = time::interval(time::Duration::from_secs(60));
+    timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
-        emitter.emit(()).await;
-        loop {
-            timer.tick().await;
-            emitter.emit(()).await;
-
-            // Calculate a delta if we're ticking per minute to keep ticks stable
-            // Based on i3status-rust
-            let current = jiff::Zoned::now().second() as u64 % 60;
-            if current != 0 {
-                timer.reset_after(time::Duration::from_secs(60 - current));
-            }
+    loop {
+        timer.tick().await;
+        if sender.unbounded_send(()).is_err() {
+            break;
         }
-    }))
+
+        // Calculate a delta if we're ticking per minute to keep ticks stable
+        // Based on i3status-rust
+        let current = jiff::Zoned::now().second() as u64 % 60;
+        if current != 0 {
+            timer.reset_after(time::Duration::from_secs(60 - current));
+        }
+    }
 }

@@ -2,16 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use cctk::sctk::reexports::calloop;
-use cosmic::iced::futures::{self, SinkExt};
-use cosmic::iced::{self, Subscription, stream};
 use cosmic_settings_a11y_manager_subscription::{
     self as thread, AccessibilityEvent, AccessibilityRequest,
 };
-use std::sync::LazyLock;
-use tokio::sync::Mutex;
-
-pub static WAYLAND_RX: LazyLock<Mutex<Option<tokio::sync::mpsc::Receiver<AccessibilityEvent>>>> =
-    LazyLock::new(|| Mutex::new(None));
+use futures::channel::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone)]
 pub enum WaylandUpdate {
@@ -20,63 +14,17 @@ pub enum WaylandUpdate {
     Errored,
 }
 
-pub fn a11y_subscription() -> iced::Subscription<WaylandUpdate> {
-    Subscription::run_with(std::any::TypeId::of::<WaylandUpdate>(), |_| {
-        stream::channel(50, move |mut output| async move {
-            let mut state = State::Waiting;
-
-            loop {
-                state = start_listening(state, &mut output).await;
-            }
-        })
-    })
-}
-
-async fn start_listening(
-    state: State,
-    output: &mut futures::channel::mpsc::Sender<WaylandUpdate>,
-) -> State {
-    match state {
-        State::Waiting => {
-            let mut guard: tokio::sync::MutexGuard<'_, Option<tokio::sync::mpsc::Receiver<_>>> =
-                WAYLAND_RX.lock().await;
-            let rx = {
-                if guard.is_none() {
-                    if let Ok(WaylandWatcher { rx, tx }) = WaylandWatcher::new() {
-                        *guard = Some(rx);
-                        _ = output.send(WaylandUpdate::Started(tx)).await;
-                    } else {
-                        _ = output.send(WaylandUpdate::Errored).await;
-                        return State::Error;
-                    }
-                }
-                guard.as_mut().unwrap()
-            };
-            if let Some(w) = rx.recv().await {
-                _ = output.send(WaylandUpdate::State(w)).await;
-                State::Waiting
-            } else {
-                _ = output.send(WaylandUpdate::Errored).await;
-                State::Error
-            }
+/// Follows the compositor's accessibility settings.
+pub async fn watch_a11y(output: UnboundedSender<WaylandUpdate>) {
+    let Ok((tx, mut rx)) = thread::spawn_wayland_connection(1) else {
+        _ = output.unbounded_send(WaylandUpdate::Errored);
+        return;
+    };
+    _ = output.unbounded_send(WaylandUpdate::Started(tx));
+    while let Some(event) = rx.recv().await {
+        if output.unbounded_send(WaylandUpdate::State(event)).is_err() {
+            return;
         }
-        State::Error => cosmic::iced::futures::future::pending().await,
     }
-}
-
-pub enum State {
-    Waiting,
-    Error,
-}
-
-pub struct WaylandWatcher {
-    rx: tokio::sync::mpsc::Receiver<AccessibilityEvent>,
-    tx: calloop::channel::Sender<AccessibilityRequest>,
-}
-
-impl WaylandWatcher {
-    pub fn new() -> anyhow::Result<Self> {
-        let (tx, rx) = thread::spawn_wayland_connection(1)?;
-        Ok(Self { tx, rx })
-    }
+    _ = output.unbounded_send(WaylandUpdate::Errored);
 }
