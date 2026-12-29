@@ -26,9 +26,12 @@ Depends:
     cosmic-greeter-daemon,
     cosmic-randr,
     dbus,
+    libfontconfig1,
+    libvulkan1,
+    libwayland-client0,
     ${misc:Depends},
     ${shlibs:Depends}
-Recommends: xinit
+Recommends: mesa-vulkan-drivers, xinit
 Suggests: libpam-fprintd
 Provides: x-display-manager
 Description: Cosmic Greeter

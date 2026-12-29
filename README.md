@@ -1,5 +1,5 @@
 # cosmic-greeter
-libcosmic greeter for greetd, which can be run inside cosmic-comp
+GPUI greeter and lock screen for greetd, which can be run inside cosmic-comp
 
 ## Development
 

@@ -2,41 +2,32 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use color_eyre::eyre::WrapErr;
-use cosmic::app::{Core, Settings, Task};
-use cosmic::cctk::wayland_protocols::xdg::shell::client::xdg_positioner::Gravity;
-use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
-use cosmic::iced::event::wayland::{OutputEvent, SessionLockEvent};
-use cosmic::iced::futures::{self, SinkExt};
-use cosmic::iced::platform_specific::shell::wayland::commands::session_lock::{
-    destroy_lock_surface, lock, unlock,
-};
-use cosmic::iced::runtime::core::window::Id as SurfaceId;
-use cosmic::iced::runtime::platform_specific::wayland::subsurface::SctkSubsurfaceSettings;
-use cosmic::iced::{
-    self, Alignment, Background, Border, Length, Point, Rectangle, Size, Subscription,
-};
-use cosmic::surface::action::LiveSettings;
-use cosmic::{Element, executor, surface, theme, widget};
 use cosmic_config::CosmicConfigEntry;
-use cosmic_greeter_daemon::{TimeAppletConfig, UserData};
-use std::any::TypeId;
+use cosmic_gpui::CosmicTheme;
+use cosmic_greeter_daemon::{BgState, TimeAppletConfig, UserData};
+use futures::StreamExt;
+use futures::channel::mpsc::{self, UnboundedSender};
+use gpui::{
+    App, AppContext as _, Context, DisplayId, Entity, QuitMode, RenderImage, Subscription, Window,
+    WindowKind, WindowOptions, div, prelude::*, session_lock::SessionLockEvent,
+};
 use std::ffi::{CStr, CString};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use std::{env, fs, process};
-use tokio::sync::mpsc;
+use std::{env, fs};
+use tokio::runtime::Handle;
 use tokio::task;
 use tracing::level_filters::LevelFilter;
 use tracing::warn;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
-use wayland_client::Proxy;
-use wayland_client::protocol::wl_output::WlOutput;
+use zeroize::Zeroizing;
 
-use crate::common::{self, Common, DEFAULT_MENU_ITEM_HEIGHT, MAX_WIDTH};
+use crate::common::{self, Status, Wallpapers, decode_avatar};
 use crate::fl;
+use crate::ui::{self, Field, InputFocus, MenuItem, Screens};
 
 /// Minimum time duration of a PAM attempt.
 ///
@@ -87,22 +78,42 @@ pub fn main(user: pwd::Passwd) -> Result<(), Box<dyn std::error::Error>> {
     // We are already the user at this point
     user_data.load_config_as_user();
 
-    let flags = Flags {
-        user_icon: user_data
-            .icon_opt
-            .take()
-            .map(widget::image::Handle::from_bytes),
-        user_data,
-        lockfile_opt: lockfile_opt(),
-        #[cfg(feature = "logind")]
-        logind_available: crate::logind::is_available(),
-        #[cfg(not(feature = "logind"))]
-        logind_available: false,
-    };
+    #[cfg(feature = "logind")]
+    let logind_available = crate::logind::is_available();
+    #[cfg(not(feature = "logind"))]
+    let logind_available = false;
 
-    let settings = Settings::default().no_main_window(true);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .wrap_err("failed to start the async runtime")?;
+    let handle = runtime.handle().clone();
 
-    cosmic::app::run::<App>(settings, flags)?;
+    gpui_platform::application()
+        // There are no windows while the session is unlocked.
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            CosmicTheme::init(cx);
+            CosmicTheme::follow_changes(cx);
+            ui::bind_keys(cx);
+            let (sender, mut messages) = mpsc::unbounded();
+            let locker = cx.new(|cx| Locker::new(user_data, logind_available, handle, sender, cx));
+            cx.observe_displays({
+                let locker = locker.downgrade();
+                move |_, cx| {
+                    locker.update(cx, |locker, cx| locker.sync_screens(cx)).ok();
+                }
+            })
+            .detach();
+            // This task keeps the locker alive while nothing is on screen.
+            cx.spawn(async move |cx| {
+                while let Some(message) = messages.next().await {
+                    locker.update(cx, |locker, cx| locker.update(message, cx));
+                }
+            })
+            .detach();
+        });
 
     Ok(())
 }
@@ -132,7 +143,7 @@ fn pam_error_to_message(error: &pam_client::Error) -> String {
     }
 }
 
-pub fn pam_thread(username: String, conversation: Conversation) -> Result<(), pam_client::Error> {
+fn pam_thread(username: String, conversation: Conversation) -> Result<(), pam_client::Error> {
     //TODO: send errors to GUI, restart process
 
     // Create PAM context
@@ -149,32 +160,55 @@ pub fn pam_thread(username: String, conversation: Conversation) -> Result<(), pa
     Ok(())
 }
 
-pub struct Conversation {
-    msg_tx: futures::channel::mpsc::Sender<cosmic::Action<Message>>,
-    value_rx: mpsc::Receiver<String>,
+/// What one PAM session says to the screen.
+pub enum PamMessage {
+    /// A question to answer on the channel from [`PamMessage::Ready`].
+    Question {
+        text: String,
+        secret: bool,
+    },
+    Info(String),
+    Error(String),
+    Ready(tokio::sync::mpsc::Sender<Zeroizing<String>>),
+    Authenticated,
+}
+
+/// Messages of one lock. Those of an earlier one are ignored, so that nothing
+/// left over can unlock a later lock.
+#[derive(Clone)]
+struct PamSender {
+    lock: u64,
+    sender: UnboundedSender<Message>,
+}
+
+impl PamSender {
+    fn send(&self, message: PamMessage) -> Result<(), pam_client::ErrorCode> {
+        self.sender
+            .unbounded_send(Message::Pam(self.lock, message))
+            .map_err(|err| {
+                tracing::error!("failed to send to the lock screen: {err}");
+                pam_client::ErrorCode::CONV_ERR
+            })
+    }
+}
+
+struct Conversation {
+    sender: PamSender,
+    value_rx: tokio::sync::mpsc::Receiver<Zeroizing<String>>,
+}
+
+fn utf8(prompt: &CStr) -> Result<String, pam_client::ErrorCode> {
+    prompt.to_str().map(str::to_string).map_err(|err| {
+        tracing::error!("failed to convert prompt to UTF-8: {:?}", err);
+        pam_client::ErrorCode::CONV_ERR
+    })
 }
 
 impl Conversation {
-    fn prompt_value(
-        &mut self,
-        prompt_c: &CStr,
-        secret: bool,
-    ) -> Result<CString, pam_client::ErrorCode> {
-        let prompt = prompt_c.to_str().map_err(|err| {
-            tracing::error!("failed to convert prompt to UTF-8: {:?}", err);
-            pam_client::ErrorCode::CONV_ERR
-        })?;
-
-        futures::executor::block_on(async {
-            self.msg_tx
-                .send(cosmic::Action::App(
-                    common::Message::Prompt(prompt.to_string(), secret, Some(String::new())).into(),
-                ))
-                .await
-        })
-        .map_err(|err| {
-            tracing::error!("failed to send prompt: {:?}", err);
-            pam_client::ErrorCode::CONV_ERR
+    fn ask(&mut self, prompt: &CStr, secret: bool) -> Result<CString, pam_client::ErrorCode> {
+        self.sender.send(PamMessage::Question {
+            text: utf8(prompt)?,
+            secret,
         })?;
 
         let value = self.value_rx.blocking_recv().ok_or_else(|| {
@@ -182,1098 +216,594 @@ impl Conversation {
             pam_client::ErrorCode::CONV_ERR
         })?;
 
-        CString::new(value).map_err(|err| {
+        CString::new(value.as_bytes()).map_err(|err| {
             tracing::error!("failed to convert value to C string: {:?}", err);
-            pam_client::ErrorCode::CONV_ERR
-        })
-    }
-
-    fn message(&mut self, prompt_c: &CStr) -> Result<(), pam_client::ErrorCode> {
-        let prompt = prompt_c.to_str().map_err(|err| {
-            tracing::error!("failed to convert prompt to UTF-8: {:?}", err);
-            pam_client::ErrorCode::CONV_ERR
-        })?;
-
-        futures::executor::block_on(async {
-            self.msg_tx
-                .send(cosmic::Action::App(
-                    common::Message::Prompt(prompt.to_string(), false, None).into(),
-                ))
-                .await
-        })
-        .map_err(|err| {
-            tracing::error!("failed to send prompt: {:?}", err);
-            pam_client::ErrorCode::CONV_ERR
-        })
-    }
-
-    fn error_message(&mut self, prompt_c: &CStr) -> Result<(), pam_client::ErrorCode> {
-        let prompt = prompt_c.to_str().map_err(|err| {
-            tracing::error!("failed to convert prompt to UTF-8: {:?}", err);
-            pam_client::ErrorCode::CONV_ERR
-        })?;
-
-        futures::executor::block_on(async {
-            self.msg_tx
-                .send(cosmic::Action::App(Message::Error(prompt.to_string())))
-                .await
-        })
-        .map_err(|err| {
-            tracing::error!("failed to send error message: {:?}", err);
             pam_client::ErrorCode::CONV_ERR
         })
     }
 }
 
 impl pam_client::ConversationHandler for Conversation {
-    fn prompt_echo_on(&mut self, prompt_c: &CStr) -> Result<CString, pam_client::ErrorCode> {
-        tracing::info!("prompt_echo_on {:?}", prompt_c);
-        self.prompt_value(prompt_c, false)
+    fn prompt_echo_on(&mut self, prompt: &CStr) -> Result<CString, pam_client::ErrorCode> {
+        tracing::info!("prompt_echo_on {:?}", prompt);
+        self.ask(prompt, false)
     }
-    fn prompt_echo_off(&mut self, prompt_c: &CStr) -> Result<CString, pam_client::ErrorCode> {
-        tracing::info!("prompt_echo_off {:?}", prompt_c);
-        self.prompt_value(prompt_c, true)
+    fn prompt_echo_off(&mut self, prompt: &CStr) -> Result<CString, pam_client::ErrorCode> {
+        tracing::info!("prompt_echo_off {:?}", prompt);
+        self.ask(prompt, true)
     }
-    fn text_info(&mut self, prompt_c: &CStr) {
-        tracing::info!("text_info {:?}", prompt_c);
-        match self.message(prompt_c) {
-            Ok(()) => (),
-            Err(err) => {
-                tracing::warn!("failed to send text_info: {:?}", err);
-            }
+    fn text_info(&mut self, prompt: &CStr) {
+        tracing::info!("text_info {:?}", prompt);
+        if let Err(err) = utf8(prompt).and_then(|text| self.sender.send(PamMessage::Info(text))) {
+            tracing::warn!("failed to send text_info: {:?}", err);
         }
     }
-    fn error_msg(&mut self, prompt_c: &CStr) {
-        tracing::info!("error_msg {:?}", prompt_c);
-        match self.error_message(prompt_c) {
-            Ok(()) => (),
-            Err(err) => {
-                tracing::warn!("failed to send error_msg: {:?}", err);
-            }
+    fn error_msg(&mut self, prompt: &CStr) {
+        tracing::info!("error_msg {:?}", prompt);
+        if let Err(err) = utf8(prompt).and_then(|text| self.sender.send(PamMessage::Error(text))) {
+            tracing::warn!("failed to send error_msg: {:?}", err);
         }
     }
 }
 
-#[derive(Clone)]
-pub struct Flags {
-    user_data: UserData,
-    user_icon: Option<widget::image::Handle>,
-    lockfile_opt: Option<PathBuf>,
-    logind_available: bool,
+/// Asks PAM to check the user, again and again until it agrees.
+async fn authenticate(username: String, sender: PamSender) {
+    loop {
+        let attempt_start = tokio::time::Instant::now();
+        let (value_tx, value_rx) = tokio::sync::mpsc::channel(1);
+        if sender.send(PamMessage::Ready(value_tx)).is_err() {
+            return;
+        }
+
+        let pam_res = {
+            let username = username.clone();
+            let conversation = Conversation {
+                sender: sender.clone(),
+                value_rx,
+            };
+            task::spawn_blocking(move || pam_thread(username, conversation)).await
+        };
+
+        let error = match pam_res {
+            Ok(Ok(())) => {
+                tracing::info!("successfully authenticated");
+                _ = sender.send(PamMessage::Authenticated);
+                return;
+            }
+            Ok(Err(err)) => {
+                tracing::warn!("authentication error: {}", err);
+                pam_error_to_message(&err)
+            }
+            Err(err) => {
+                tracing::error!("authentication task failed: {err}");
+                fl!("auth-error-default")
+            }
+        };
+        if sender.send(PamMessage::Error(error)).is_err() {
+            return;
+        }
+
+        tokio::time::sleep_until(attempt_start + PAM_MIN_ATTEMPT_DURATION).await;
+    }
 }
 
-///TODO: this is custom code that should be better handled by libcosmic
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Dropdown {
-    Keyboard,
-}
-
-/// Messages that are used specifically by our [`App`].
-#[derive(Clone, Debug)]
 pub enum Message {
-    None,
-    Common(common::Message),
-    OutputEvent(OutputEvent, WlOutput),
-    SessionLockEvent(SessionLockEvent),
-    Channel(mpsc::Sender<String>),
-    BackgroundState(cosmic_bg_config::state::State),
-    DropdownToggle(Dropdown),
-    KeyboardLayout(usize),
+    Status(common::Event),
+    Pam(u64, PamMessage),
+    Background(BgState),
+    TimeApplet(TimeAppletConfig),
     Inhibit(Arc<OwnedFd>),
-    Submit(String),
-    Surface(surface::Action<Message>),
-    Suspend,
-    TimeAppletConfig(TimeAppletConfig),
-    Error(String),
     Lock,
     Unlock,
 }
 
-impl From<common::Message> for Message {
-    fn from(message: common::Message) -> Self {
-        Self::Common(message)
-    }
-}
-
-#[derive(Clone, Debug)]
 enum State {
-    Locking,
-    Locked {
-        task_handle: cosmic::iced::task::Handle,
-    },
-    Unlocking,
     Unlocked,
+    Locking,
+    Locked { pam: task::AbortHandle },
 }
 
 impl Drop for State {
     fn drop(&mut self) {
         // Abort the locked task when the state is changed.
-        if let Self::Locked { task_handle } = self {
+        if let Self::Locked { pam } = self {
             tracing::info!("dropping lockscreen tasks");
-            task_handle.abort();
+            pam.abort();
         }
     }
 }
 
-/// The [`App`] stores application-specific state.
-pub struct App {
-    common: Common<Message>,
-    flags: Flags,
+/// The question on screen, with its input unless it only says something.
+struct Prompt {
+    text: String,
+    field: Option<(Field, Subscription)>,
+}
+
+pub struct Locker {
+    user_data: UserData,
+    user_icon: Option<Arc<RenderImage>>,
+    status: Status,
+    wallpapers: Wallpapers,
+    screens: Screens,
     state: State,
-    dropdown_opt: Option<Dropdown>,
-    inhibit_opt: Option<Arc<OwnedFd>>,
-    value_tx_opt: Option<mpsc::Sender<String>>,
+    lock_number: u64,
+    prompt: Option<Prompt>,
+    error: Option<String>,
     authenticating: bool,
+    value_tx: Option<tokio::sync::mpsc::Sender<Zeroizing<String>>>,
+    keyboard_menu: bool,
+    inhibit: Option<Arc<OwnedFd>>,
+    lockfile: Option<PathBuf>,
+    logind_available: bool,
+    runtime: Handle,
+    sender: UnboundedSender<Message>,
+    _watches: Vec<Box<dyn std::any::Any>>,
 }
 
-impl App {
-    fn menu(&self, surface_id: SurfaceId) -> Element<'_, Message> {
-        let window_width = self
-            .common
-            .window_size
-            .get(&surface_id)
-            .map(|s| s.width)
-            .unwrap_or(MAX_WIDTH);
-        let menu_width = if window_width > MAX_WIDTH {
-            MAX_WIDTH
-        } else {
-            window_width
-        };
-        let left_element = {
-            let military_time = self.flags.user_data.time_applet_config.military_time;
-            let date_time_column = self.common.time.date_time_widget(military_time);
-
-            let mut status_row = widget::row::with_capacity(2).padding(16.0).spacing(12.0);
-
-            if let Some(network_icon) = self.common.network_icon_opt.as_ref() {
-                status_row = status_row.push(network_icon.clone());
-            }
-
-            if let Some((power_icon, power_percent)) = &self.common.power_info_opt {
-                status_row = status_row.push(
-                    iced::widget::row![
-                        power_icon.clone(),
-                        widget::text(format!("{:.0}%", power_percent)),
-                    ]
-                    .align_y(Alignment::Center),
-                );
-            }
-
-            //TODO: move code for custom dropdowns to libcosmic
-            let menu_checklist = |label, value, message| {
-                Element::from(
-                    widget::menu::menu_button(vec![
-                        if value {
-                            widget::icon::from_name("object-select-symbolic")
-                                .size(16)
-                                .icon()
-                                .width(Length::Fixed(16.0))
-                                .into()
-                        } else {
-                            widget::space::horizontal()
-                                .width(Length::Fixed(17.0))
-                                .into()
-                        },
-                        widget::space::horizontal().width(Length::Fixed(8.0)).into(),
-                        widget::text(label)
-                            .align_x(iced::alignment::Horizontal::Left)
-                            .into(),
-                    ])
-                    .on_press(message),
-                )
-            };
-            let dropdown_menu = |items: Vec<_>| {
-                let item_cnt = items.len();
-
-                let items = widget::menu::menu_column::MenuColumn::with_children(items);
-                let items = if item_cnt > 7 {
-                    Element::from(
-                        widget::scrollable(items)
-                            .height(Length::Fixed(DEFAULT_MENU_ITEM_HEIGHT * 7.)),
-                    )
-                } else {
-                    Element::from(items)
-                };
-
-                let menu: widget::Container<'_, Message, cosmic::prelude::Theme> =
-                    widget::container(items)
-                        .padding(1)
-                        //TODO: move style to libcosmic
-                        .class(theme::Container::custom(|theme| {
-                            let cosmic = theme.cosmic();
-                            let component = &cosmic.background(theme.transparent).component;
-                            widget::container::Style {
-                                icon_color: Some(component.on.into()),
-                                text_color: Some(component.on.into()),
-                                background: Some(Background::Color(component.base.into())),
-                                border: Border {
-                                    radius: 8.0.into(),
-                                    width: 1.0,
-                                    color: component.divider.into(),
-                                },
-                                ..Default::default()
-                            }
-                        }))
-                        .width(Length::Fixed(240.0));
-
-                if let Some(t) = self.common.rectangle_tracker.as_ref() {
-                    Element::from(t.container((surface_id, true), menu))
-                } else {
-                    menu.into()
-                }
-            };
-
-            let mut input_button = widget::popover(
-                widget::container(
-                    widget::button::custom(
-                        widget::text(
-                            self.common
-                                .active_layouts
-                                .get(self.common.current_keyboard_layout)
-                                .map(|x| x.name())
-                                .unwrap_or_default(),
-                        )
-                        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                        .height(16)
-                        .center(),
-                    )
-                    .padding(12.0)
-                    .on_press(Message::DropdownToggle(Dropdown::Keyboard)),
-                )
-                .max_width(80),
-            )
-            .position(widget::popover::Position::Bottom);
-            if matches!(self.dropdown_opt, Some(Dropdown::Keyboard)) {
-                let mut items = Vec::with_capacity(self.common.active_layouts.len());
-                for (i, layout) in self.common.active_layouts.iter().enumerate() {
-                    items.push(menu_checklist(
-                        &layout.description,
-                        i == self.common.current_keyboard_layout,
-                        Message::KeyboardLayout(i),
-                    ));
-                }
-                input_button = input_button.popup(dropdown_menu(items));
-            }
-
-            //TODO: implement these buttons
-            let mut button_row = iced::widget::row![
-                /*TODO: greeter accessibility options
-                widget::button::custom(widget::icon::from_name(
-                    "applications-accessibility-symbolic"
-                ))
-                .padding(12.0)
-                .on_press(Message::None),
-                */
-                widget::tooltip(
-                    widget::button::custom(widget::icon::from_name("input-keyboard-symbolic"))
-                        .padding(12.0)
-                        .on_press(Message::Common(common::Message::OnScreenKeyboard)),
-                    widget::text(fl!("on-screen-keyboard")),
-                    widget::tooltip::Position::Top,
-                ),
-                widget::tooltip(
-                    input_button,
-                    widget::text(fl!("keyboard-layout")),
-                    widget::tooltip::Position::Top
-                ),
-            ];
-            if cfg!(feature = "logind") && self.flags.logind_available {
-                button_row = button_row.push(widget::tooltip(
-                    widget::button::custom(widget::icon::from_name("system-suspend-symbolic"))
-                        .padding(12.0)
-                        .on_press(Message::Suspend),
-                    widget::text(fl!("suspend")),
-                    widget::tooltip::Position::Top,
-                ));
-            }
-            let button_row = button_row.padding([16.0, 0.0, 0.0, 0.0]).spacing(8.0);
-
-            widget::container(iced::widget::column![
-                date_time_column,
-                widget::divider::horizontal::default().width(Length::Fixed(menu_width / 2. - 16.)),
-                status_row,
-                widget::divider::horizontal::default().width(Length::Fixed(menu_width / 2. - 16.)),
-                button_row,
-            ])
-            .align_x(Alignment::Start)
-        };
-
-        let right_element = {
-            let mut column = widget::column::with_capacity(5)
-                .spacing(12.0)
-                .max_width(280.0);
-
-            let military_time = self.flags.user_data.time_applet_config.military_time;
-            let space_height = match military_time {
-                true => 63.0,
-                false => 10.0,
-            };
-
-            // Add top spacing for better visual appearance
-            // Bottom of the password text input field should align with bottom of time widget
-            column = column.push(widget::space::vertical().height(Length::Fixed(space_height)));
-
-            // Display user icon or empty transparent box
-            if let Some(icon_handle) = &self.flags.user_icon {
-                column = column.push(
-                    widget::container(
-                        widget::image(icon_handle)
-                            .width(Length::Fixed(78.0))
-                            .height(Length::Fixed(78.0))
-                            .content_fit(iced::ContentFit::Fill),
-                    )
-                    .padding(0.0)
-                    .width(Length::Fill)
-                    .height(Length::Fixed(78.0))
-                    .align_x(Alignment::Center),
-                );
-            } else {
-                // Empty transparent box for users without icons
-                column = column.push(
-                    widget::container(widget::space::horizontal().width(Length::Fixed(78.0)))
-                        .padding(0.0)
-                        .width(Length::Fill)
-                        .height(Length::Fixed(78.0))
-                        .align_x(Alignment::Center),
-                );
-            }
-
-            column = column.push(
-                widget::container(widget::text::title4(&self.flags.user_data.full_name))
-                    .width(Length::Fill)
-                    .align_x(Alignment::Center),
-            );
-
-            if let Some((prompt, secret, value_opt)) = &self.common.prompt_opt {
-                match value_opt {
-                    Some(value) => {
-                        let text_input_id = self
-                            .common
-                            .surface_names
-                            .get(&surface_id)
-                            .and_then(|id| self.common.text_input_ids.get(id))
-                            .cloned()
-                            .unwrap_or_else(|| cosmic::widget::Id::new("text_input"));
-
-                        let mut text_input = widget::secure_input(
-                            prompt.clone(),
-                            value.as_str(),
-                            Some(
-                                common::Message::Prompt(
-                                    prompt.clone(),
-                                    !*secret,
-                                    Some(value.clone()),
-                                )
-                                .into(),
-                            ),
-                            *secret,
-                        )
-                        .id(text_input_id);
-
-                        // Don't allow input when authenticating
-                        if !self.authenticating {
-                            text_input = text_input
-                                .on_input(|input| {
-                                    common::Message::Prompt(prompt.clone(), *secret, Some(input))
-                                        .into()
-                                })
-                                .on_submit(Message::Submit);
-                        }
-
-                        if *secret {
-                            text_input = text_input.password()
-                        }
-
-                        column = column.push(text_input);
-
-                        if self.common.caps_lock && !self.authenticating {
-                            column = column.push(widget::text(fl!("caps-lock")));
-                        } else if self.common.error_opt.is_none() {
-                            column = column.push(widget::text(""));
-                        }
-                    }
-                    None => {
-                        column = column.push(widget::text(prompt));
-                    }
-                }
-            }
-
-            // Show either authenticating message or error message in the same location
-            if self.authenticating {
-                column = column.push(
-                    widget::container(
-                        widget::row::with_capacity(2)
-                            .spacing(8.0)
-                            .align_y(Alignment::Center)
-                            .push(widget::indeterminate_circular().size(16.0))
-                            .push(widget::text(fl!("authenticating"))),
-                    )
-                    .width(Length::Fill)
-                    .align_x(Alignment::Center),
-                );
-            } else if let Some(error) = &self.common.error_opt {
-                column = column.push(
-                    widget::text(error)
-                        .class(theme::Text::Color(iced::Color::from_rgb(1.0, 0.0, 0.0))),
-                );
-                if !self.common.caps_lock {
-                    column = column.push(widget::text(""));
-                }
-            } else {
-                column = column.push(widget::text(""));
-            }
-
-            widget::container(column)
-                .align_x(Alignment::Center)
-                .width(Length::Fill)
-        };
-        let menu = widget::layer_container(
-            iced::widget::row![left_element, right_element].align_y(Alignment::Start),
-        )
-        .layer(cosmic::cosmic_theme::Layer::Background)
-        .padding(16)
-        .class(cosmic::theme::Container::Custom(Box::new(
-            |theme: &cosmic::Theme| {
-                // Use background appearance as the base
-                let mut appearance =
-                    widget::container::Catalog::style(theme, &cosmic::theme::Container::Background);
-                let c: iced::Color = theme.cosmic().background(theme.transparent).base.into();
-                appearance.background = Some(iced::Background::Color(c));
-                appearance.border = iced::Border::default().rounded(16.0);
-                appearance
-            },
-        )))
-        .width(Length::Fill)
-        .height(Length::Shrink);
-        let menu = if let Some(t) = self.common.rectangle_tracker.as_ref() {
-            Element::from(t.container((surface_id, false), menu))
-        } else {
-            menu.into()
-        };
-        widget::container(widget::column::with_children(vec![
-            widget::space::vertical()
-                .height(Length::FillPortion(1))
-                .into(),
-            menu,
-            widget::space::vertical()
-                .height(Length::FillPortion(4))
-                .into(),
-        ]))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .class(cosmic::theme::Container::Transparent)
-        .into()
-    }
+/// Sends the config at `name` now and whenever it changes.
+fn watch_config<C: CosmicConfigEntry + 'static>(
+    config: Result<cosmic_config::Config, cosmic_config::Error>,
+    sender: &UnboundedSender<Message>,
+    wrap: fn(C) -> Message,
+) -> Option<Box<dyn std::any::Any>> {
+    let config = config
+        .inspect_err(|err| tracing::warn!("not following a setting: {err}"))
+        .ok()?;
+    let read = move |config: &cosmic_config::Config| {
+        C::get_entry(config).unwrap_or_else(|(errors, entry)| {
+            tracing::info!("errors loading a setting: {errors:?}");
+            entry
+        })
+    };
+    _ = sender.unbounded_send(wrap(read(&config)));
+    let sender = sender.clone();
+    let watcher = config
+        .watch(move |config, _| {
+            _ = sender.unbounded_send(wrap(read(config)));
+        })
+        .inspect_err(|err| tracing::warn!("not following a setting: {err}"))
+        .ok()?;
+    Some(Box::new(watcher))
 }
 
-/// Implement [`cosmic::Application`] to integrate with COSMIC.
-impl cosmic::Application for App {
-    /// Default async executor to use with the app.
-    type Executor = executor::Default;
-
-    /// Argument received [`cosmic::Application::new`].
-    type Flags = Flags;
-
-    /// Message type specific to our [`App`].
-    type Message = Message;
-
-    /// The unique application ID to supply to the window manager.
-    const APP_ID: &'static str = "com.system76.CosmicGreeter";
-
-    fn core(&self) -> &Core {
-        &self.common.core
-    }
-
-    fn core_mut(&mut self) -> &mut Core {
-        &mut self.common.core
-    }
-
-    /// Creates the application, and optionally emits command on initialize.
-    fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
-        core.set_app_type(cosmic::core::AppType::System);
-
-        let (mut common, common_task) = Common::init(core);
-        common.on_output_event = Some(Box::new(|output_event, output| {
-            Message::OutputEvent(output_event, output)
-        }));
-        common.on_session_lock_event = Some(Box::new(Message::SessionLockEvent));
-        common.update_user_data(&flags.user_data);
-
-        let already_locked = match flags.lockfile_opt {
-            Some(ref lockfile) => lockfile.exists(),
-            None => false,
+impl Locker {
+    fn new(
+        mut user_data: UserData,
+        logind_available: bool,
+        runtime: Handle,
+        sender: UnboundedSender<Message>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let status = {
+            let mut status = Status::new(&runtime, &sender, Message::Status);
+            status.update_layouts(&user_data);
+            status
         };
+        let mut wallpapers = Wallpapers::default();
+        wallpapers.load(&user_data, cx);
+        let user_icon = user_data
+            .icon_opt
+            .take()
+            .and_then(|bytes| decode_avatar(&bytes));
 
-        let mut app = App {
-            common,
-            flags,
-            state: State::Unlocked,
-            dropdown_opt: None,
-            inhibit_opt: None,
-            value_tx_opt: None,
-            authenticating: false,
-        };
+        let watches = [
+            watch_config::<BgState>(
+                cosmic_config::Config::new_state(cosmic_bg_config::NAME, BgState::version()),
+                &sender,
+                Message::Background,
+            ),
+            watch_config::<TimeAppletConfig>(
+                cosmic_config::Config::new(
+                    "com.system76.CosmicAppletTime",
+                    TimeAppletConfig::VERSION,
+                ),
+                &sender,
+                Message::TimeApplet,
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
 
-        let task = if cfg!(feature = "logind") && app.flags.logind_available {
-            if already_locked {
-                // Recover previously locked state
-                tracing::info!("recovering previous locked state");
-                app.state = State::Locking;
-                lock()
-            } else {
-                // When logind is available, wait for lock signal
-                Task::none()
-            }
-        } else {
-            // When logind is not available, lock immediately
+        #[cfg(feature = "logind")]
+        if logind_available {
+            runtime.spawn(crate::logind::watch(sender.clone()));
+        }
+
+        let lockfile = lockfile_opt();
+        // Without logind there is nothing to say when to lock, so lock now.
+        let recovering = lockfile.as_ref().is_some_and(|lockfile| lockfile.exists());
+        if !logind_available || recovering {
             tracing::info!("locking immediately");
-            app.state = State::Locking;
-            lock()
-        };
+            _ = sender.unbounded_send(Message::Lock);
+        }
 
-        (app, Task::batch([task, common_task]))
+        Self {
+            user_data,
+            user_icon,
+            status,
+            wallpapers,
+            screens: Screens::default(),
+            state: State::Unlocked,
+            lock_number: 0,
+            prompt: None,
+            error: None,
+            authenticating: false,
+            value_tx: None,
+            keyboard_menu: false,
+            inhibit: None,
+            lockfile,
+            logind_available,
+            runtime,
+            sender,
+            _watches: watches,
+        }
     }
 
-    /// Handle application events here.
-    fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
+    fn update(&mut self, message: Message, cx: &mut Context<Self>) {
         match message {
-            Message::None => {}
-            Message::Common(common_message) => {
-                if matches!(&common_message, common::Message::Prompt(_, _, Some(_)))
-                    && self.authenticating
-                {
-                    self.authenticating = false;
-                    self.common.prompt_opt = None;
+            Message::Status(event) => self.status.handle(event),
+            Message::Pam(lock, message) => {
+                if lock != self.lock_number || !matches!(self.state, State::Locked { .. }) {
+                    return;
                 }
-                return self.common.update(common_message);
+                self.pam(message, cx);
             }
-            Message::OutputEvent(output_event, output) => {
-                match output_event {
-                    OutputEvent::Created(output_info_opt) => {
-                        tracing::info!("output {}: created", output.id());
-
-                        let surface_id = SurfaceId::unique();
-                        let subsurface_id = SurfaceId::unique();
-
-                        if let Some(old_surface_id) =
-                            self.common.surface_ids.insert(output.clone(), surface_id)
-                        {
-                            //TODO: remove old surface?
-                            tracing::warn!(
-                                "output {}: already had surface ID {:?}",
-                                output.id(),
-                                old_surface_id
-                            );
-                            return Task::none();
-                        }
-
-                        self.common
-                            .subsurface_outputs
-                            .insert(subsurface_id, output.clone());
-
-                        let size = if let Some((w, h)) =
-                            output_info_opt.as_ref().and_then(|info| info.logical_size)
-                        {
-                            Some((Some(w as u32), Some(h as u32)))
-                        } else {
-                            Some((None, None))
-                        };
-                        match output_info_opt {
-                            Some(output_info) => match output_info.name {
-                                Some(output_name) => {
-                                    self.common
-                                        .output_names
-                                        .insert(output.clone(), output_name.clone());
-                                    self.common
-                                        .surface_names
-                                        .insert(surface_id, output_name.clone());
-                                    self.common
-                                        .surface_names
-                                        .insert(subsurface_id, output_name.clone());
-                                    self.common.surface_images.remove(&surface_id);
-                                    self.common.update_wallpapers(&self.flags.user_data);
-                                    let text_input_id =
-                                        widget::Id::new(format!("input-{output_name}",));
-                                    self.common
-                                        .text_input_ids
-                                        .insert(output_name.clone(), text_input_id.clone());
-                                }
-                                None => {
-                                    tracing::warn!("output {}: no output name", output.id());
-                                }
-                            },
-                            None => {
-                                tracing::warn!("output {}: no output info", output.id());
-                            }
-                        }
-
-                        let unwrapped_size = size
-                            .map(|s| (s.0.unwrap_or(1920), s.1.unwrap_or(1080)))
-                            .unwrap_or((1920, 1080));
-                        let (loc, sub_size) = if unwrapped_size.0 as f32 > MAX_WIDTH {
-                            (
-                                Point::new(unwrapped_size.0 as f32 / 2. - 400., 32.),
-                                Size::new(MAX_WIDTH, unwrapped_size.1 as f32 - 32.),
-                            )
-                        } else {
-                            (
-                                Point::new(0., 32.),
-                                Size::new(unwrapped_size.0 as f32, unwrapped_size.1 as f32 - 32.),
-                            )
-                        };
-                        self.common.window_size.insert(
-                            surface_id,
-                            Size::new(unwrapped_size.0 as f32, unwrapped_size.1 as f32),
-                        );
-
-                        self.common
-                            .subsurface_rects
-                            .insert(output.clone(), Rectangle::new(loc, sub_size));
-
-                        let msg = cosmic::surface::action::subsurface(
-                            move |_: &mut App| SctkSubsurfaceSettings {
-                                parent: surface_id,
-                                id: subsurface_id,
-                                loc,
-                                size: Some(sub_size),
-                                z: 10,
-                                steal_keyboard_focus: true,
-                                gravity: Gravity::BottomRight,
-                                offset: (0, 0),
-                                input_zone: None,
-                            },
-                            Some(Box::new(move |app: &App| {
-                                app.menu(subsurface_id).map(cosmic::Action::App)
-                            })),
-                        );
-
-                        if matches!(self.state, State::Locked { .. }) {
-                            return cosmic::task::message(cosmic::Action::Surface(
-                                cosmic::surface::action::lock(
-                                    || LiveSettings {
-                                        padding: None,
-                                        corners: None,
-                                        blur: Some(false),
-                                    },
-                                    surface_id,
-                                    output,
-                                    None::<fn() -> cosmic::Element<'static, cosmic::Action<Message>>>,
-                                ),
-                            ))
-                            .chain(cosmic::task::message(cosmic::Action::Surface(msg)));
-                        }
-                    }
-                    OutputEvent::Removed => {
-                        tracing::info!("output {}: removed", output.id());
-                        match self.common.surface_ids.remove(&output) {
-                            Some(surface_id) => {
-                                self.common.surface_images.remove(&surface_id);
-                                self.common.surface_names.remove(&surface_id);
-                                self.common.window_size.remove(&surface_id);
-                                if let Some(n) = self.common.surface_names.remove(&surface_id) {
-                                    self.common.text_input_ids.remove(&n);
-                                }
-                                if matches!(self.state, State::Locked { .. }) {
-                                    return destroy_lock_surface(surface_id);
-                                }
-                            }
-                            None => {
-                                tracing::warn!("output {}: no surface found", output.id());
-                            }
-                        }
-                    }
-                    OutputEvent::InfoUpdate(info) => {
-                        let size = if let Some((w, h)) = info.logical_size {
-                            Some((Some(w as u32), Some(h as u32)))
-                        } else {
-                            Some((None, None))
-                        };
-                        let unwrapped_size = size
-                            .map(|s| (s.0.unwrap_or(1920), s.1.unwrap_or(1080)))
-                            .unwrap_or((1920, 1080));
-                        let (loc, sub_size) = if unwrapped_size.0 as f32 > MAX_WIDTH {
-                            (
-                                Point::new(unwrapped_size.0 as f32 / 2. - 400., 32.),
-                                Size::new(MAX_WIDTH, unwrapped_size.1 as f32 - 32.),
-                            )
-                        } else {
-                            (Point::ORIGIN, Size::new(1920., 1080.))
-                        };
-                        self.common
-                            .subsurface_rects
-                            .insert(output.clone(), Rectangle::new(loc, sub_size));
-
-                        tracing::info!("output {}: info update", output.id());
-                    }
-                }
+            Message::Background(bg_state) => {
+                self.user_data.bg_state = bg_state;
+                self.user_data.load_wallpapers_as_user();
+                self.wallpapers.load(&self.user_data, cx);
             }
-            Message::SessionLockEvent(session_lock_event) => match session_lock_event {
-                SessionLockEvent::Focused(..) => {}
-                SessionLockEvent::Locked => {
-                    tracing::info!("session locked");
-                    if matches!(self.state, State::Locked { .. }) {
-                        return Task::none();
-                    }
-
-                    let username = self.flags.user_data.name.clone();
-                    let (locked_task, locked_handle) =
-                        cosmic::task::stream(cosmic::iced::stream::channel(
-                            16,
-                            |mut msg_tx: futures::channel::mpsc::Sender<_>| async move {
-                                // Send heartbeat once a second to update time.
-                                let heartbeat_future = {
-                                    let mut output = msg_tx.clone();
-                                    async move {
-                                        let mut interval =
-                                            tokio::time::interval(Duration::from_secs(1));
-
-                                        loop {
-                                            output
-                                                .send(cosmic::Action::App(Message::None))
-                                                .await
-                                                .unwrap();
-
-                                            interval.tick().await;
-                                        }
-                                    }
-                                };
-
-                                let pam_future = async {
-                                    loop {
-                                        let attempt_start = tokio::time::Instant::now();
-                                        let (value_tx, value_rx) = mpsc::channel(16);
-                                        msg_tx
-                                            .send(cosmic::Action::App(Message::Channel(value_tx)))
-                                            .await
-                                            .unwrap();
-
-                                        let pam_res = {
-                                            let username = username.clone();
-                                            let msg_tx = msg_tx.clone();
-                                            task::spawn_blocking(move || {
-                                                pam_thread(
-                                                    username,
-                                                    Conversation { msg_tx, value_rx },
-                                                )
-                                            })
-                                            .await
-                                            .unwrap()
-                                        };
-
-                                        match pam_res {
-                                            Ok(()) => {
-                                                tracing::info!("successfully authenticated");
-                                                msg_tx
-                                                    .send(cosmic::Action::App(Message::Unlock))
-                                                    .await
-                                                    .unwrap();
-                                                break;
-                                            }
-                                            Err(err) => {
-                                                tracing::warn!("authentication error: {}", err);
-                                                msg_tx
-                                                    .send(cosmic::Action::App(Message::Error(
-                                                        pam_error_to_message(&err),
-                                                    )))
-                                                    .await
-                                                    .unwrap();
-                                            }
-                                        }
-
-                                        let retry_at = attempt_start + PAM_MIN_ATTEMPT_DURATION;
-                                        tokio::time::sleep_until(retry_at).await;
-                                    }
-                                };
-
-                                futures::pin_mut!(heartbeat_future);
-                                futures::pin_mut!(pam_future);
-                                futures::future::select(heartbeat_future, pam_future).await;
-                            },
-                        ))
-                        .abortable();
-
-                    let mut commands = Vec::with_capacity(self.common.surface_ids.len() + 1);
-                    commands.push(locked_task);
-
-                    self.state = State::Locked {
-                        task_handle: locked_handle,
-                    };
-
-                    // Allow suspend
-                    self.inhibit_opt = None;
-
-                    // Create lock surfaces
-                    for (output, surface_id) in self.common.surface_ids.iter() {
-                        commands.push(cosmic::task::message(cosmic::Action::Surface(
-                            cosmic::surface::action::lock(
-                                || LiveSettings {
-                                    padding: None,
-                                    corners: None,
-                                    blur: Some(false),
-                                },
-                                *surface_id,
-                                output.clone(),
-                                None::<fn() -> cosmic::Element<'static, cosmic::Action<Message>>>,
-                            ),
-                        )));
-
-                        if let Some((rect, name)) = self
-                            .common
-                            .subsurface_rects
-                            .get(output)
-                            .copied()
-                            .zip(self.common.output_names.get(output))
-                        {
-                            let subsurface_id = SurfaceId::unique();
-                            self.common
-                                .subsurface_outputs
-                                .insert(subsurface_id, output.clone());
-                            let surface_id = *surface_id;
-                            self.common.surface_names.insert(surface_id, name.clone());
-                            self.common
-                                .surface_names
-                                .insert(subsurface_id, name.clone());
-
-                            let msg = cosmic::surface::action::subsurface(
-                                move |_: &mut App| SctkSubsurfaceSettings {
-                                    parent: surface_id,
-                                    id: subsurface_id,
-                                    loc: Point::new(rect.x, rect.y),
-                                    size: Some(Size::new(rect.width, rect.height)),
-                                    z: 10,
-                                    steal_keyboard_focus: true,
-                                    gravity: Gravity::BottomRight,
-                                    offset: (0, 0),
-                                    input_zone: None,
-                                },
-                                Some(Box::new(move |app: &App| {
-                                    app.menu(subsurface_id).map(cosmic::Action::App)
-                                })),
-                            );
-                            commands.push(cosmic::task::message(cosmic::Action::Surface(msg)));
-                        } else {
-                            tracing::error!("no rectangle for subsurface creation...");
-                        }
-                    }
-                    return Task::batch(commands);
-                }
-                SessionLockEvent::Unlocked => {
-                    tracing::info!("session unlocked");
-                    self.state = State::Unlocked;
-                    self.common.prompt_opt = None;
-
-                    let mut commands = Vec::new();
-                    for surface_id in self.common.surface_ids.values() {
-                        self.common.surface_names.remove(surface_id);
-                        self.common.window_size.remove(surface_id);
-                        commands.push(destroy_lock_surface(*surface_id));
-                    }
-                    if cfg!(feature = "logind") && self.flags.logind_available {
-                        return Task::batch(commands);
-                        // When logind is available, stick around for more lock signals
-                    } else {
-                        // When logind is not available, exit immediately after unlocking
-                        //TODO: cleaner method to exit?
-                        process::exit(0);
-                    }
-                }
-                //TODO: handle finished signal
-                _ => {}
-            },
-            Message::Channel(value_tx) => {
-                self.value_tx_opt = Some(value_tx);
-            }
-            Message::BackgroundState(bg_state) => {
-                self.flags.user_data.bg_state = bg_state;
-                self.flags.user_data.load_wallpapers_as_user();
-                self.common.surface_images.clear();
-                self.common.update_wallpapers(&self.flags.user_data);
-            }
-            Message::DropdownToggle(dropdown) => {
-                if self.dropdown_opt == Some(dropdown) {
-                    self.dropdown_opt = None;
-                    return self.common.dropdown_blur_rects(false);
-                } else {
-                    self.dropdown_opt = Some(dropdown);
-                    return self.common.dropdown_blur_rects(true);
-                }
-            }
+            Message::TimeApplet(config) => self.user_data.time_applet_config = config,
             Message::Inhibit(inhibit) => match self.state {
                 State::Locked { .. } => {
                     tracing::info!("no need to inhibit sleep when already locked");
                 }
-                _ => {
-                    self.inhibit_opt = Some(inhibit);
-                }
+                _ => self.inhibit = Some(inhibit),
             },
-            Message::KeyboardLayout(layout_i) => {
-                if let Some(keyboard_layout) = &self.common.keyboard_layout {
-                    keyboard_layout.set_group(layout_i as u32);
-                }
-                self.common.current_keyboard_layout = layout_i;
-                if self.dropdown_opt == Some(Dropdown::Keyboard) {
-                    self.dropdown_opt = None;
-                    return self.common.dropdown_blur_rects(false);
-                }
+            Message::Lock => self.lock(cx),
+            Message::Unlock => self.unlock(cx),
+        }
+        cx.notify();
+    }
+
+    fn pam(&mut self, message: PamMessage, cx: &mut Context<Self>) {
+        match message {
+            PamMessage::Ready(value_tx) => self.value_tx = Some(value_tx),
+            PamMessage::Question { text, secret } => {
+                self.authenticating = false;
+                let field = Field::new(text.clone(), secret, cx, Self::submit);
+                self.prompt = Some(Prompt {
+                    text,
+                    field: Some(field),
+                });
             }
-            Message::Submit(value) => {
-                if value.is_empty() {
-                    return Task::none();
-                }
-                self.common.error_opt = None;
-                self.authenticating = true;
-                match self.value_tx_opt.take() {
-                    Some(value_tx) => {
-                        return cosmic::task::future(async move {
-                            value_tx.send(value).await.unwrap();
-                            Message::Channel(value_tx)
-                        });
-                    }
-                    None => tracing::warn!("tried to submit when value_tx_opt not set"),
-                }
+            PamMessage::Info(text) => {
+                self.prompt = Some(Prompt { text, field: None });
             }
-            Message::Suspend => {
-                #[cfg(feature = "logind")]
-                return cosmic::Task::future(async move { crate::logind::suspend().await.err() })
-                    .and_then(|err| {
-                        tracing::error!("failed to suspend: {:?}", err);
-                        cosmic::task::message(cosmic::Action::App(Message::Error(err.to_string())))
-                    });
-            }
-            Message::TimeAppletConfig(config) => {
-                self.flags.user_data.time_applet_config = config;
-            }
-            Message::Error(error) => {
-                self.common.error_opt = Some(error);
+            PamMessage::Error(error) => {
+                self.error = Some(error);
                 self.authenticating = false;
             }
-            Message::Lock => match self.state {
-                State::Unlocked => {
-                    tracing::info!("session locking");
-                    self.state = State::Locking;
-                    // Clear errors
-                    self.common.error_opt = None;
-                    // Clear value_tx
-                    self.value_tx_opt = None;
-                    // Reset authenticating state
-                    self.authenticating = false;
-                    // Try to create lockfile when locking
-                    if let Some(ref lockfile) = self.flags.lockfile_opt
-                        && let Err(err) = fs::File::create(lockfile)
-                    {
-                        tracing::warn!("failed to create lockfile {:?}: {}", lockfile, err);
-                    }
-                    // Tell compositor to lock
-                    return lock();
-                }
-                State::Unlocking => {
-                    tracing::info!("session still unlocking");
-                }
-                State::Locking | State::Locked { .. } => {
-                    tracing::info!("session already locking or locked");
-                }
+            PamMessage::Authenticated => self.unlock(cx),
+        }
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.authenticating {
+            return;
+        }
+        let Some((field, _)) = self
+            .prompt
+            .as_ref()
+            .and_then(|prompt| prompt.field.as_ref())
+        else {
+            return;
+        };
+        let value = Zeroizing::new(field.input.read(cx).text().to_string());
+        if value.is_empty() {
+            return;
+        }
+        field.input.update(cx, |input, cx| input.clear(cx));
+        self.error = None;
+        match &self.value_tx {
+            Some(value_tx) => match value_tx.try_send(value) {
+                Ok(()) => self.authenticating = true,
+                Err(err) => tracing::warn!("PAM is not waiting for an answer: {err}"),
             },
-            Message::Unlock => {
-                match self.state {
-                    State::Locked { .. } => {
-                        tracing::info!("sessing unlocking");
-                        self.state = State::Unlocking;
-                        // Clear errors
-                        self.common.error_opt = None;
-                        // Clear value_tx
-                        self.value_tx_opt = None;
-                        // Stop authenticating
-                        self.authenticating = false;
-                        self.common.prompt_opt = None;
+            None => tracing::warn!("tried to submit before PAM was ready"),
+        }
+        cx.notify();
+    }
 
-                        // Try to delete lockfile when unlocking
-                        if let Some(ref lockfile) = self.flags.lockfile_opt
-                            && let Err(err) = fs::remove_file(lockfile)
-                        {
-                            tracing::warn!("failed to remove lockfile {:?}: {}", lockfile, err);
-                        }
+    fn reset_form(&mut self) {
+        self.prompt = None;
+        self.error = None;
+        self.value_tx = None;
+        self.authenticating = false;
+        self.keyboard_menu = false;
+    }
 
-                        // Destroy lock surfaces
-                        let mut commands = Vec::with_capacity(self.common.surface_ids.len() + 1);
-
-                        for surface_id in self.common.surface_ids.values() {
-                            self.common.surface_names.remove(surface_id);
-                            self.common.window_size.remove(surface_id);
-                            commands.push(destroy_lock_surface(*surface_id));
-                        }
-
-                        // Tell compositor to unlock
-                        commands.push(unlock());
-
-                        // Wait to exit until `Unlocked` event, when server has processed unlock
-                        return Task::batch(commands);
-                    }
-                    State::Locking => {
-                        tracing::info!("session still locking");
-                    }
-                    State::Unlocking | State::Unlocked => {
-                        tracing::info!("session already unlocking or unlocked");
-                    }
-                }
-            }
-            Message::Surface(a) => {
-                return cosmic::task::message(cosmic::Action::Surface(a));
+    fn lock(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.state, State::Unlocked) {
+            tracing::info!("session already locking or locked");
+            return;
+        }
+        tracing::info!("session locking");
+        self.state = State::Locking;
+        self.reset_form();
+        // Try to create lockfile when locking
+        if let Some(lockfile) = &self.lockfile
+            && let Err(err) = fs::File::create(lockfile)
+        {
+            tracing::warn!("failed to create lockfile {:?}: {}", lockfile, err);
+        }
+        let locker = cx.weak_entity();
+        let asked = cx.lock_session(move |event, cx| {
+            locker
+                .update(cx, |locker, cx| locker.lock_event(event, cx))
+                .ok();
+        });
+        match asked {
+            // The compositor may wait for the windows before it says "locked".
+            Ok(()) => self.sync_screens(cx),
+            Err(err) => {
+                tracing::error!("failed to lock the session: {err:#}");
+                self.not_locked(cx);
             }
         }
-        Task::none()
     }
 
-    // Not used for layer surface window
-    fn view(&self) -> Element<'_, Self::Message> {
-        unimplemented!()
+    /// The compositor will not lock the session.
+    fn not_locked(&mut self, cx: &mut Context<Self>) {
+        self.state = State::Unlocked;
+        self.screens.close(cx);
+        if !self.logind_available {
+            cx.quit();
+        }
     }
 
-    /// Creates a view after each update.
-    fn view_window(&self, _surface_id: SurfaceId) -> Element<'_, Self::Message> {
-        widget::space::horizontal().into()
-    }
-
-    fn subscription(&self) -> Subscription<Self::Message> {
-        let mut subscriptions = Vec::with_capacity(7);
-
-        subscriptions.push(self.common.subscription().map(Message::from));
-
-        struct BackgroundSubscription;
-        subscriptions.push(
-            cosmic_config::config_state_subscription(
-                TypeId::of::<BackgroundSubscription>(),
-                cosmic_bg_config::NAME.into(),
-                cosmic_bg_config::state::State::version(),
-            )
-            .map(|res| {
-                if !res.errors.is_empty() {
-                    tracing::info!("errors loading background state: {:?}", res.errors);
+    fn lock_event(&mut self, event: SessionLockEvent, cx: &mut Context<Self>) {
+        match event {
+            SessionLockEvent::Locked => {
+                tracing::info!("session locked");
+                if !matches!(self.state, State::Locking) {
+                    return;
                 }
-                Message::BackgroundState(res.config)
-            }),
-        );
-
-        struct TimeAppletSubscription;
-        subscriptions.push(
-            cosmic_config::config_subscription(
-                TypeId::of::<TimeAppletSubscription>(),
-                "com.system76.CosmicAppletTime".into(),
-                TimeAppletConfig::VERSION,
-            )
-            .map(|res| {
-                if !res.errors.is_empty() {
-                    tracing::info!("errors loading background state: {:?}", res.errors);
+                self.lock_number += 1;
+                let sender = PamSender {
+                    lock: self.lock_number,
+                    sender: self.sender.clone(),
+                };
+                let pam = self
+                    .runtime
+                    .spawn(authenticate(self.user_data.name.clone(), sender))
+                    .abort_handle();
+                self.state = State::Locked { pam };
+                // Allow suspend
+                self.inhibit = None;
+            }
+            SessionLockEvent::Finished => {
+                if matches!(self.state, State::Locking) {
+                    tracing::error!("the compositor refused to lock the session");
+                    self.not_locked(cx);
+                } else {
+                    // Stay up: only a proven user unlocks.
+                    tracing::warn!("the compositor ended the lock");
                 }
-                Message::TimeAppletConfig(res.config)
-            }),
-        );
+            }
+        }
+        cx.notify();
+    }
 
+    fn unlock(&mut self, cx: &mut Context<Self>) {
+        match self.state {
+            State::Locked { .. } => {}
+            State::Locking => {
+                tracing::info!("session still locking");
+                return;
+            }
+            State::Unlocked => {
+                tracing::info!("session already unlocked");
+                return;
+            }
+        }
+        tracing::info!("session unlocking");
+        if let Err(err) = cx.unlock_session() {
+            tracing::error!("failed to unlock the session: {err:#}");
+            return;
+        }
+        self.state = State::Unlocked;
+        self.reset_form();
+        // Try to delete lockfile when unlocking
+        if let Some(lockfile) = &self.lockfile
+            && let Err(err) = fs::remove_file(lockfile)
+        {
+            tracing::warn!("failed to remove lockfile {:?}: {}", lockfile, err);
+        }
+        self.screens.close(cx);
+        // With logind, stay around for more lock signals.
+        if !self.logind_available {
+            cx.quit();
+        }
+    }
+
+    fn sync_screens(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.state, State::Unlocked) {
+            return;
+        }
+        let mut screens = std::mem::take(&mut self.screens);
+        screens.sync(
+            |display| WindowOptions {
+                titlebar: None,
+                display_id: Some(display),
+                kind: WindowKind::SessionLock,
+                app_id: Some("com.system76.CosmicGreeter".into()),
+                ..Default::default()
+            },
+            LockScreen::new,
+            |locker| &mut locker.screens,
+            cx,
+        );
+        self.screens = screens;
+    }
+
+    fn form(&self, window: &Window, cx: &App) -> gpui::Div {
+        let mut form = ui::form()
+            // The bottom of the input lines up with the bottom of the time.
+            .pt(gpui::px(
+                if self.user_data.time_applet_config.military_time {
+                    63.0
+                } else {
+                    10.0
+                },
+            ))
+            .child(ui::avatar(self.user_icon.clone()))
+            .child(cosmic_gpui::title4(self.user_data.full_name.clone()));
+        if self.authenticating {
+            return form.child(ui::busy(fl!("authenticating"), cx));
+        }
+        if let Some(prompt) = &self.prompt {
+            form = match &prompt.field {
+                Some((field, _)) => form.child(field.view(cx)),
+                None => form.child(div().text_center().child(prompt.text.clone())),
+            };
+        }
+        if window.capslock().on {
+            form = form.child(fl!("caps-lock"));
+        }
+        if let Some(error) = &self.error {
+            form = form.child(ui::error_text(error.clone(), cx));
+        }
+        form
+    }
+
+    fn buttons(&self, locker: &Entity<Self>, cx: &App) -> gpui::Div {
+        let layout = self
+            .status
+            .active_layouts
+            .get(self.status.current_layout)
+            .map(|layout| layout.name())
+            .unwrap_or_default();
+        let toggle = locker.clone();
+        let layout_button = ui::action_button(
+            "keyboard-layout",
+            fl!("keyboard-layout"),
+            div().max_w(gpui::px(80.0)).truncate().child(layout),
+            move |_, _, cx| {
+                toggle.update(cx, |locker, cx| {
+                    locker.keyboard_menu = !locker.keyboard_menu;
+                    cx.notify();
+                })
+            },
+            cx,
+        );
+        let layouts = self.keyboard_menu.then(|| {
+            let items = self
+                .status
+                .active_layouts
+                .iter()
+                .enumerate()
+                .map(|(index, layout)| {
+                    let locker = locker.clone();
+                    MenuItem::new(
+                        ("layout", index),
+                        layout.description.clone(),
+                        index == self.status.current_layout,
+                        move |_, _, cx| {
+                            locker.update(cx, |locker, cx| {
+                                locker.status.set_layout(index);
+                                locker.keyboard_menu = false;
+                                cx.notify();
+                            })
+                        },
+                    )
+                })
+                .collect();
+            ui::menu(items, cx)
+        });
+
+        let mut buttons = ui::button_row()
+            .child(ui::icon_button(
+                "on-screen-keyboard",
+                "input-keyboard-symbolic",
+                fl!("on-screen-keyboard"),
+                |_, _, _| common::toggle_on_screen_keyboard(),
+                cx,
+            ))
+            .child(ui::dropdown(layout_button, layouts));
         #[cfg(feature = "logind")]
-        if self.flags.logind_available {
-            subscriptions.push(crate::logind::subscription());
+        if self.logind_available {
+            let runtime = self.runtime.clone();
+            buttons = buttons.child(ui::icon_button(
+                "suspend",
+                "system-suspend-symbolic",
+                fl!("suspend"),
+                move |_, _, _| {
+                    runtime.spawn(async {
+                        if let Err(err) = crate::logind::suspend().await {
+                            tracing::error!("failed to suspend: {err:?}");
+                        }
+                    });
+                },
+                cx,
+            ));
         }
+        buttons
+    }
+}
 
-        Subscription::batch(subscriptions)
+/// The lock window of one display.
+struct LockScreen {
+    locker: Entity<Locker>,
+    display: DisplayId,
+    focus: InputFocus,
+}
+
+impl LockScreen {
+    fn new(
+        locker: Entity<Locker>,
+        display: DisplayId,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&locker, |_, _, cx| cx.notify()).detach();
+        Self {
+            locker,
+            display,
+            focus: InputFocus::default(),
+        }
+    }
+}
+
+impl Render for LockScreen {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let input = self
+            .locker
+            .read(cx)
+            .prompt
+            .as_ref()
+            .and_then(|prompt| prompt.field.as_ref())
+            .map(|(field, _)| field.input.clone());
+        self.focus.follow(input.as_ref(), window, cx);
+
+        let locker = self.locker.read(cx);
+        let buttons = locker.buttons(&self.locker, cx);
+        let military_time = locker.user_data.time_applet_config.military_time;
+        let card = ui::card(
+            ui::overview(&locker.status, military_time, buttons, cx),
+            locker.form(window, cx),
+            cx,
+        );
+        let picture = locker.wallpapers.get(self.display, cx);
+        let dismiss = self.locker.clone();
+        InputFocus::restore_on_click(ui::screen(picture, card, cx), input)
+            .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
+            .on_action(move |_: &ui::Dismiss, _, cx| {
+                dismiss.update(cx, |locker, cx| {
+                    locker.keyboard_menu = false;
+                    cx.notify();
+                })
+            })
     }
 }

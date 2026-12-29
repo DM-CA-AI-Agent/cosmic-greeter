@@ -1,36 +1,18 @@
-use cosmic::iced::futures::channel::mpsc;
-use cosmic::iced::futures::{SinkExt, StreamExt};
-use cosmic::iced::{Subscription, stream};
-use futures_util::select;
-use std::any::TypeId;
+use futures::{StreamExt, channel::mpsc::UnboundedSender, select};
 use std::time::Duration;
 use upower_zbus::{BatteryState, BatteryType, UPowerProxy};
 use zbus::{Connection, Result};
 
-pub fn subscription() -> Subscription<Option<(f64, bool, bool)>> {
-    struct PowerSubscription;
-
-    Subscription::run_with(TypeId::of::<PowerSubscription>(), |_| {
-        stream::channel(16, |mut msg_tx| async move {
-            match handler(&mut msg_tx).await {
-                Ok(()) => {}
-                Err(err) => {
-                    tracing::warn!("upower error: {}", err);
-                    //TODO: send error
-                }
-            }
-
-            // If reading power status failed, clear power icon
-            msg_tx.send(None).await.unwrap();
-
-            //TODO: should we retry on error?
-            futures_util::future::pending().await
-        })
-    })
+pub async fn watch(msg_tx: UnboundedSender<Option<(f64, bool, bool)>>) {
+    if let Err(err) = handler(&msg_tx).await {
+        tracing::warn!("upower error: {}", err);
+        // If reading power status failed, clear power icon
+        _ = msg_tx.unbounded_send(None);
+    }
 }
 
 //TODO: use never type?
-pub async fn handler(msg_tx: &mut mpsc::Sender<Option<(f64, bool, bool)>>) -> Result<()> {
+pub async fn handler(msg_tx: &UnboundedSender<Option<(f64, bool, bool)>>) -> Result<()> {
     let zbus = Connection::system().await?;
     let upower = UPowerProxy::new(&zbus).await?;
     let dev = upower.get_display_device().await?;
@@ -73,13 +55,18 @@ pub async fn handler(msg_tx: &mut mpsc::Sender<Option<(f64, bool, bool)>>) -> Re
             ));
         }
 
-        msg_tx.send(info_opt).await.unwrap();
+        if msg_tx.unbounded_send(info_opt).is_err() {
+            return Ok(());
+        }
 
         // Waits until icon or percentage have changed, and at least one second has passed.
-        select! {
-            _ = state_changed.next() => {},
-            _ = percentage_changed.next() => {},
-            _ = charge_threshold_enabled_changed.next() => {}
+        let open = select! {
+            change = state_changed.next() => change.is_some(),
+            change = percentage_changed.next() => change.is_some(),
+            change = charge_threshold_enabled_changed.next() => change.is_some(),
+        };
+        if !open {
+            return Ok(());
         }
         interval.tick().await;
     }

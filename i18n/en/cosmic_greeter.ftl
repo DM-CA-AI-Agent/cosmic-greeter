@@ -36,3 +36,5 @@ auth-error-credentials = Incorrect password. Please check your keyboard layout a
 auth-error-denied = Access denied.
 auth-error-maxtries = Too many failed authentication attempts.
 auth-error-account = Account is unavailable or disabled.
+show-password = Show password
+hide-password = Hide password

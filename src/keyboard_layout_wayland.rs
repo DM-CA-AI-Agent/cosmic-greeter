@@ -12,9 +12,8 @@ use cctk::{
         protocol::{wl_keyboard, wl_seat},
     },
 };
-use cosmic::iced;
-use cosmic::iced::futures::{SinkExt, channel::mpsc, executor::block_on};
-use std::{hash::Hash, thread};
+use futures::channel::mpsc::UnboundedSender;
+use std::thread;
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -22,23 +21,19 @@ pub enum Event {
     Group(usize),
 }
 
-pub fn subscription(connection: Connection) -> iced::Subscription<Event> {
-    #[derive(Clone)]
-    struct WaylandSubscription(Connection);
-    impl Hash for WaylandSubscription {
-        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-            self.0.backend().display_id().hash(state);
+/// Follows the keyboard layout on a thread of its own, and returns the
+/// connection so that requests made on the layout can be flushed.
+pub fn watch(sender: UnboundedSender<Event>) -> Option<Connection> {
+    let connection = Connection::connect_to_env()
+        .inspect_err(|err| tracing::warn!("cannot follow the keyboard layout: {err}"))
+        .ok()?;
+    let events = connection.clone();
+    thread::spawn(move || {
+        if let Err(err) = run(events, sender) {
+            tracing::warn!("stopped following the keyboard layout: {err}");
         }
-    }
-    iced::Subscription::run_with(
-        WaylandSubscription(connection),
-        |WaylandSubscription(connection)| {
-            let connection = connection.clone();
-            iced::stream::channel(8, move |sender| async move {
-                thread::spawn(move || thread(connection, sender));
-            })
-        },
-    )
+    });
+    Some(connection)
 }
 
 struct Keyboard {
@@ -57,7 +52,7 @@ struct AppData {
     registry_state: RegistryState,
     keyboard_layout_state: KeyboardLayoutState,
     keyboard: Option<Keyboard>,
-    sender: mpsc::Sender<Event>,
+    sender: UnboundedSender<Event>,
 }
 
 impl KeyboardLayoutHandler for AppData {
@@ -69,7 +64,7 @@ impl KeyboardLayoutHandler for AppData {
         _keyboard_layout: &ZcosmicKeyboardLayoutV1,
         group: u32,
     ) {
-        let _ = block_on(self.sender.send(Event::Group(group as usize)));
+        _ = self.sender.unbounded_send(Event::Group(group as usize));
     }
 }
 
@@ -103,10 +98,9 @@ impl SeatHandler for AppData {
             keyboard.release();
 
             if let Some(keyboard_layout) = keyboard_layout {
-                let _ = block_on(
-                    self.sender
-                        .send(Event::KeyboardLayout(keyboard_layout.clone())),
-                );
+                _ = self
+                    .sender
+                    .unbounded_send(Event::KeyboardLayout(keyboard_layout.clone()));
                 self.keyboard = Some(Keyboard {
                     seat,
                     keyboard_layout,
@@ -132,8 +126,8 @@ impl SeatHandler for AppData {
     }
 }
 
-fn thread(conn: Connection, sender: mpsc::Sender<Event>) {
-    let (globals, mut event_queue) = registry_queue_init(&conn).unwrap();
+fn run(conn: Connection, sender: UnboundedSender<Event>) -> Result<(), Box<dyn std::error::Error>> {
+    let (globals, mut event_queue) = registry_queue_init(&conn)?;
     let qh = event_queue.handle();
     let registry_state = RegistryState::new(&globals);
     let seat_state = SeatState::new(&globals, &qh);
@@ -147,7 +141,7 @@ fn thread(conn: Connection, sender: mpsc::Sender<Event>) {
         sender,
     };
     loop {
-        event_queue.blocking_dispatch(&mut app_data).unwrap();
+        event_queue.blocking_dispatch(&mut app_data)?;
     }
 }
 

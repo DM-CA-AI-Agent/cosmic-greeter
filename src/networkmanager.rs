@@ -1,9 +1,6 @@
-use cosmic::iced::Subscription;
-use cosmic::iced::futures::channel::mpsc;
-use cosmic::iced::futures::{SinkExt, StreamExt};
 use cosmic_dbus_networkmanager::device::SpecificDevice;
 use cosmic_dbus_networkmanager::nm::NetworkManager;
-use std::any::TypeId;
+use futures::{StreamExt, channel::mpsc::UnboundedSender};
 use std::cmp;
 use std::time::Duration;
 use zbus::{Connection, Result};
@@ -35,30 +32,16 @@ impl NetworkIcon {
     }
 }
 
-pub fn subscription() -> Subscription<Option<&'static str>> {
-    struct NetworkSubscription;
-
-    Subscription::run_with(TypeId::of::<NetworkSubscription>(), |_| {
-        cosmic::iced::stream::channel(16, |mut msg_tx| async move {
-            match handler(&mut msg_tx).await {
-                Ok(()) => {}
-                Err(err) => {
-                    tracing::warn!("networkmanager error: {}", err);
-                    //TODO: send error
-                }
-            }
-
-            // If reading network status failed, clear network icon
-            msg_tx.send(None).await.unwrap();
-
-            //TODO: should we retry on error?
-            futures_util::future::pending().await
-        })
-    })
+pub async fn watch(msg_tx: UnboundedSender<Option<&'static str>>) {
+    if let Err(err) = handler(&msg_tx).await {
+        tracing::warn!("networkmanager error: {}", err);
+    }
+    // If reading network status failed, clear network icon
+    _ = msg_tx.unbounded_send(None);
 }
 
 //TODO: use never type?
-pub async fn handler(msg_tx: &mut mpsc::Sender<Option<&'static str>>) -> Result<()> {
+pub async fn handler(msg_tx: &UnboundedSender<Option<&'static str>>) -> Result<()> {
     let zbus = Connection::system().await?;
     let nm = NetworkManager::new(&zbus).await?;
     let mut active_conns_changed = nm.receive_active_connections_changed().await;
@@ -96,10 +79,14 @@ pub async fn handler(msg_tx: &mut mpsc::Sender<Option<&'static str>>) -> Result<
             }
         }
 
-        msg_tx.send(Some(icon.name())).await.unwrap();
+        if msg_tx.unbounded_send(Some(icon.name())).is_err() {
+            return Ok(());
+        }
 
         // Waits until active connections have changed and at least one second has passed
-        active_conns_changed.next().await;
+        if active_conns_changed.next().await.is_none() {
+            return Ok(());
+        }
         interval.tick().await;
     }
 }
